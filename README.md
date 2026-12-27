@@ -2,7 +2,7 @@
 
 ![testes](https://github.com/badolfr22-dot/triagem-ia-api/actions/workflows/testes.yml/badge.svg)
 
-API em **Python (FastAPI)** que recebe mensagens de clientes, usa **IA (Claude)** para classificar cada uma e guarda tudo num banco **SQL**. O objetivo é que um pequeno negócio saiba na hora o que é urgente, sem precisar ler mensagem por mensagem.
+API em **Python (FastAPI)** que recebe mensagens de clientes, usa **IA (Claude)** para classificar cada uma e guarda tudo num banco **SQL**. Também responde dúvidas com base nos documentos do próprio negócio (**RAG**), citando a fonte. O objetivo é que um pequeno negócio saiba na hora o que é urgente, sem precisar ler mensagem por mensagem.
 
 ## O problema
 
@@ -37,6 +37,10 @@ Para cada mensagem a API devolve:
 | `GET` | `/mensagens/{id}` | Detalhe de uma mensagem |
 | `PATCH` | `/mensagens/{id}/status` | Atualiza o andamento do atendimento |
 | `GET` | `/relatorio` | Totais por categoria e urgentes em aberto |
+| `POST` | `/documentos` | Envia um documento (texto ou Markdown) para a base; o mesmo nome substitui o antigo |
+| `GET` | `/documentos` | Lista os documentos |
+| `DELETE` | `/documentos/{id}` | Remove um documento |
+| `POST` | `/perguntas` | Responde com base nos documentos |
 | `GET` | `/saude` | Verificação de funcionamento |
 
 A documentação interativa (Swagger) fica em `/docs` quando a API está rodando.
@@ -62,6 +66,37 @@ curl -X POST http://localhost:8000/mensagens \
   "criado_em": "2026-11-03T14:00:00+00:00"
 }
 ```
+
+## Respostas com base em documentos (RAG)
+
+```
+Documento ──▶ trechos por seção ──▶ SQLite FTS5
+                                        │
+Pergunta ──▶ busca os 3 melhores trechos ──▶ Claude responde só com eles ──▶ resposta + fontes
+                    │
+                    └── nada relevante: não chama a IA e encaminha para uma pessoa
+```
+
+```bash
+curl -X POST http://localhost:8000/perguntas \
+  -H "Content-Type: application/json" \
+  -d '{"pergunta": "Quanto é a taxa de entrega?"}'
+```
+
+A resposta traz `fontes` (os trechos usados), `respondido_por` (`ia` ou `busca`) e `encaminhar_para_humano`. Sem chave de API, devolve o melhor trecho do documento como está. Há um documento fictício de exemplo em `exemplos/loja_exemplo.md`.
+
+### Avaliação da busca
+
+```bash
+python -m avaliacao.avaliar
+```
+
+| Conjunto | Certo em 1º lugar | Certo entre os 3 primeiros | Recusou o que não está na base |
+|---|---|---|---|
+| Ajuste (usado para melhorar a busca) | 14/15 | 15/15 | 4/4 |
+| Teste (não usado no ajuste) | 9/13 | 10/13 | 3/3 |
+
+A amostra é pequena e mede só a busca, não o texto escrito pela IA. Os erros do conjunto de teste são quase todos de vocabulário: "levam em casa" não encontra "entrega". A busca é por palavras, com uma lista curta de sinônimos.
 
 ## Como rodar
 
@@ -96,6 +131,8 @@ Os testes não chamam a IA de verdade. Um cliente falso simula as respostas, inc
 - **Plano B sem IA:** se a chave não existir, a IA demorar ou responder algo fora do formato, a API classifica por regras e marca `classificado_por: "regras"`. O atendimento não para.
 - **Validação da resposta da IA:** a resposta só é aceita se a categoria e a urgência estiverem na lista permitida. Isso evita que um texto inesperado da IA quebre o sistema.
 - **SQL puro com parâmetros (`?`):** as consultas ficam visíveis e protegidas contra SQL injection, o que é coberto por teste. Para trocar por PostgreSQL basta mudar o arquivo `app/database.py`.
+- **Busca por palavras (BM25) antes de embeddings:** o FTS5 já vem no SQLite, não custa nada por consulta e não exige outro serviço. A avaliação mostra onde ele falha e serve de comparação para uma futura busca por embeddings.
+- **A IA precisa citar a fonte:** resposta sem fonte, ou com uma fonte que não existe, é descartada e entra o plano B.
 - **Índices** em `categoria` e `status`, os campos mais usados nos filtros.
 
 ## Estrutura
@@ -104,15 +141,19 @@ Os testes não chamam a IA de verdade. Um cliente falso simula as respostas, inc
 app/
   main.py           # rotas da API e validação de entrada (Pydantic)
   classificador.py  # IA + regras de plano B
+  rag.py            # divide documentos, busca trechos e responde com fonte
   database.py       # SQL e acesso ao SQLite
-tests/              # pytest: classificador, banco e API
+avaliacao/          # perguntas de teste e medição da busca
+exemplos/           # documento fictício para experimentar
+tests/              # pytest: classificador, RAG, banco e API
 ```
 
 ## Próximos passos
 
+- Busca por embeddings, comparada com a atual na mesma avaliação
 - Integrar com o **n8n** para receber mensagens do WhatsApp e do formulário do site automaticamente
 - Painel simples para a equipe acompanhar os atendimentos
-- Autenticação por chave de API
+- Autenticação por chave de API (necessária antes de publicar: hoje qualquer um que acesse a API pode alterar os documentos)
 
 ---
 

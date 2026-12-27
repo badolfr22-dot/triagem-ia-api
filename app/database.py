@@ -27,6 +27,17 @@ CREATE TABLE IF NOT EXISTS mensagens (
 );
 CREATE INDEX IF NOT EXISTS idx_mensagens_categoria ON mensagens (categoria);
 CREATE INDEX IF NOT EXISTS idx_mensagens_status    ON mensagens (status);
+
+CREATE TABLE IF NOT EXISTS documentos (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    nome      TEXT NOT NULL UNIQUE,
+    total_trechos INTEGER NOT NULL,
+    criado_em TEXT NOT NULL
+);
+-- FTS5: busca por texto do próprio SQLite, que ignora acentos e ordena por relevância (BM25).
+CREATE VIRTUAL TABLE IF NOT EXISTS trechos USING fts5(
+    titulo, conteudo, documento_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2'
+);
 """
 
 
@@ -129,3 +140,53 @@ def gerar_relatorio(caminho: str | None = None) -> dict:
         "por_urgencia": {l["urgencia"]: l["qtd"] for l in por_urgencia},
         "urgentes_em_aberto": abertas_alta,
     }
+
+
+def inserir_documento(nome: str, trechos: list[dict], caminho: str | None = None) -> dict:
+    """Guarda um documento já dividido em trechos. Se o nome já existir, substitui."""
+    agora = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with conectar(caminho) as conexao:
+        antigo = conexao.execute("SELECT id FROM documentos WHERE nome = ?", (nome,)).fetchone()
+        if antigo:
+            _apagar_documento(conexao, antigo["id"])
+        documento_id = conexao.execute(
+            "INSERT INTO documentos (nome, total_trechos, criado_em) VALUES (?, ?, ?)",
+            (nome, len(trechos), agora),
+        ).lastrowid
+        conexao.executemany(
+            "INSERT INTO trechos (titulo, conteudo, documento_id) VALUES (?, ?, ?)",
+            [(t["titulo"], t["conteudo"], documento_id) for t in trechos],
+        )
+    return {"id": documento_id, "nome": nome, "total_trechos": len(trechos), "criado_em": agora}
+
+
+def listar_documentos(caminho: str | None = None) -> list[dict]:
+    with conectar(caminho) as conexao:
+        linhas = conexao.execute("SELECT * FROM documentos ORDER BY nome").fetchall()
+    return [dict(linha) for linha in linhas]
+
+
+def remover_documento(documento_id: int, caminho: str | None = None) -> bool:
+    with conectar(caminho) as conexao:
+        return _apagar_documento(conexao, documento_id)
+
+
+def _apagar_documento(conexao: sqlite3.Connection, documento_id: int) -> bool:
+    conexao.execute("DELETE FROM trechos WHERE documento_id = ?", (documento_id,))
+    return conexao.execute("DELETE FROM documentos WHERE id = ?", (documento_id,)).rowcount > 0
+
+
+def buscar_texto(consulta: str, limite: int = 20, caminho: str | None = None) -> list[dict]:
+    """Busca na sintaxe do FTS5. O título pesa o dobro do conteúdo."""
+    with conectar(caminho) as conexao:
+        linhas = conexao.execute(
+            """
+            SELECT trechos.titulo, trechos.conteudo, documentos.nome AS documento
+            FROM trechos JOIN documentos ON documentos.id = trechos.documento_id
+            WHERE trechos MATCH ?
+            ORDER BY bm25(trechos, 2.0, 1.0)
+            LIMIT ?
+            """,
+            (consulta, limite),
+        ).fetchall()
+    return [dict(linha) for linha in linhas]

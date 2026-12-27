@@ -42,3 +42,20 @@ def test_validacao_de_entrada(cliente):
 
 def test_mensagem_inexistente(cliente):
     assert cliente.get("/mensagens/999").status_code == 404
+
+
+def test_documento_e_pergunta(cliente):
+    r = cliente.post("/documentos", json={"nome": "regras", "texto": "## Entrega\nA taxa é de R$ 5,00."})
+    assert r.status_code == 201
+    assert r.json()["total_trechos"] == 1
+
+    resposta = cliente.post("/perguntas", json={"pergunta": "Qual a taxa de entrega?"}).json()
+    assert resposta["fontes"][0]["documento"] == "regras"
+
+    assert cliente.delete(f"/documentos/{r.json()['id']}").status_code == 204
+    assert cliente.get("/documentos").json() == []
+    assert cliente.post("/perguntas", json={"pergunta": "Qual a taxa de entrega?"}).json()["encontrada"] is False
+
+
+def test_documento_so_com_titulo_e_recusado(cliente):
+    assert cliente.post("/documentos", json={"nome": "x", "texto": "## Titulo sem texto"}).status_code == 422

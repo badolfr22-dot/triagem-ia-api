@@ -6,7 +6,7 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from app import database
+from app import database, rag
 from app.classificador import classificar
 
 Categoria = Literal["agendamento", "orcamento", "reclamacao", "duvida", "outro"]
@@ -38,6 +38,37 @@ class MudarStatus(BaseModel):
     status: Status
 
 
+class NovoDocumento(BaseModel):
+    nome: str = Field(..., min_length=1, max_length=100, examples=["regras-da-loja"])
+    texto: str = Field(..., min_length=10, max_length=100_000,
+                       examples=["## Entrega\nEntregamos no Centro. A taxa é de R$ 5,00."])
+
+
+class Documento(BaseModel):
+    id: int
+    nome: str
+    total_trechos: int
+    criado_em: str
+
+
+class Pergunta(BaseModel):
+    pergunta: str = Field(..., min_length=3, max_length=500, examples=["Quanto é a taxa de entrega?"])
+
+
+class Fonte(BaseModel):
+    documento: str
+    titulo: str
+    trecho: str
+
+
+class Resposta(BaseModel):
+    encontrada: bool
+    resposta: str
+    fontes: list[Fonte]
+    respondido_por: Literal["ia", "busca"]
+    encaminhar_para_humano: bool
+
+
 @asynccontextmanager
 async def ciclo_de_vida(_: FastAPI):
     database.criar_tabelas()
@@ -46,8 +77,8 @@ async def ciclo_de_vida(_: FastAPI):
 
 app = FastAPI(
     title="Triagem IA API",
-    description="Recebe mensagens de clientes, classifica com IA e organiza o atendimento.",
-    version="1.0.0",
+    description="Recebe mensagens de clientes, classifica com IA e responde dúvidas com base nos documentos do negócio.",
+    version="1.1.0",
     lifespan=ciclo_de_vida,
 )
 
@@ -91,3 +122,27 @@ def mudar_status(mensagem_id: int, entrada: MudarStatus):
 @app.get("/relatorio", tags=["relatorios"])
 def relatorio():
     return database.gerar_relatorio()
+
+
+@app.post("/documentos", response_model=Documento, status_code=201, tags=["base de conhecimento"])
+def enviar_documento(entrada: NovoDocumento):
+    trechos = rag.dividir_em_trechos(entrada.texto)
+    if not trechos:
+        raise HTTPException(status_code=422, detail="O documento não tem conteúdo além dos títulos")
+    return database.inserir_documento(entrada.nome, trechos)
+
+
+@app.get("/documentos", response_model=list[Documento], tags=["base de conhecimento"])
+def listar_documentos():
+    return database.listar_documentos()
+
+
+@app.delete("/documentos/{documento_id}", status_code=204, tags=["base de conhecimento"])
+def remover_documento(documento_id: int):
+    if not database.remover_documento(documento_id):
+        raise HTTPException(status_code=404, detail="Documento não encontrado")
+
+
+@app.post("/perguntas", response_model=Resposta, tags=["base de conhecimento"])
+def perguntar(entrada: Pergunta):
+    return rag.responder(entrada.pergunta)
